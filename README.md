@@ -61,7 +61,7 @@ python -m dreamerv3.main \
 Proprioceptive DMC with posterior regularization:
 
 ```bash
-POST_LAM=0.5 PRIOR_LAM=0.0 ENV_NAME=dmc_walker_walk \
+POST_LAM=0.25 PRIOR_LAM=0.0 ENV_NAME=dmc_walker_walk \
 SAMPLE_FRAC=0.5 STEPS=1000000 TRAIN_RATIO=512 \
 ./run_dmc_lipschitz_seeds.sh
 ```
@@ -69,7 +69,7 @@ SAMPLE_FRAC=0.5 STEPS=1000000 TRAIN_RATIO=512 \
 Pixel DMC with posterior regularization:
 
 ```bash
-POST_LAM=0.5 PRIOR_LAM=0.0 ENV_NAME=dmc_cheetah_run \
+POST_LAM=0.25 PRIOR_LAM=0.0 ENV_NAME=dmc_cheetah_run \
 SAMPLE_FRAC=0.5 STEPS=1000000 TRAIN_RATIO=512 \
 ./run_dmc_pixel_lipschitz_seeds.sh
 ```
@@ -83,7 +83,7 @@ The GPLD experiments can be configured through environment variables passed to t
 
 | Paper quantity | Script environment variable | Dreamer config key | Typical value |
 |---|---:|---:|---:|
-| Posterior penalty coefficient `lambda_post_0` | `POST_LAM` | `agent.dyn.rssm.gp.post_lam` | `0.5` |
+| Posterior penalty coefficient `lambda_post_0` | `POST_LAM` | `agent.dyn.rssm.gp.post_lam` | `0.25` |
 | Prior penalty coefficient `lambda_prior_0` | `PRIOR_LAM` | `agent.dyn.rssm.gp.prior_lam` | `0.0` |
 | Sampling fraction `rho` | `SAMPLE_FRAC` | `agent.dyn.rssm.gp.sample_frac` | `0.5` |
 | GP stochastic rows | `GP_ROWS` | `agent.dyn.rssm.gp.gp_rows` | `32` |
@@ -104,7 +104,7 @@ For example:
 
 ```bash
 SEEDS="0 1 2 3 4" ENV_NAME=dmc_walker_walk STEPS=1000000 \
-PRIOR_LAM=0.0 POST_LAM=0.5 SAMPLE_FRAC=0.5 DECAY_TYPE=sqrt_time \
+PRIOR_LAM=0.0 POST_LAM=0.25 SAMPLE_FRAC=0.5 DECAY_TYPE=sqrt_time \
 LOGDIR_ROOT=./logdir/proprio ./run_dmc_lipschitz_seeds.sh
 ```
 
@@ -135,7 +135,7 @@ transition-probability sensitivity and the comparison stays like-for-like.
 
 ```bash
 ARM=baseline ENV_NAME=dmc_walker_run SEEDS="0 1 2 3 4" ./run_arm.sh
-ARM=gpld   POST_LAM=0.5   DECAY_TYPE=sqrt_time ./run_arm.sh
+ARM=gpld   POST_LAM=0.25  DECAY_TYPE=sqrt_time ./run_arm.sh
 ARM=vat    POST_LAM=0.1   VAT_EPS=0.1          ./run_arm.sh
 ARM=noisec POST_LAM=1.0   NOISE_SIGMA=0.1      ./run_arm.sh
 ARM=noisei NOISE_SIGMA=0.1                     ./run_arm.sh

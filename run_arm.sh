@@ -6,7 +6,7 @@ set -euo pipefail
 # runs unchanged locally, on a workstation, or in a Colab cell.
 #
 #   ARM=baseline ENV_NAME=dmc_walker_run SEEDS="0 1 2" ./run_arm.sh
-#   ARM=gpld POST_LAM=0.5 ./run_arm.sh
+#   ARM=gpld POST_LAM=0.25 ./run_arm.sh
 #   ARM=sn COEFF_OUT=60 ./run_arm.sh
 #   DRY_RUN=1 ARM=vat ./run_arm.sh      # print the command, run nothing
 #
@@ -37,7 +37,7 @@ DRY_RUN="${DRY_RUN:-0}"
 # prior_lam=0. These lambdas both WEIGHT the penalty and SELECT the head, so a
 # head with lambda 0 is not regularized at all.
 PRIOR_LAM="${PRIOR_LAM:-0.0}"
-POST_LAM="${POST_LAM:-0.5}"
+POST_LAM="${POST_LAM:-0.25}"
 SAMPLE_FRAC="${SAMPLE_FRAC:-0.5}"
 START_STEP="${START_STEP:-0}"
 DECAY_TYPE="${DECAY_TYPE:-sqrt_time}"  # none|linear|exponential|cosine|step|sqrt_time
