@@ -21,19 +21,19 @@ concat = lambda xs, a: jax.tree.map(lambda *x: jnp.concatenate(x, a), *xs)
 isimage = lambda s: s.dtype == np.uint8 and len(s.shape) == 3
 
 
-def _apply_decay(base_lam, step, gp_config):
+def _apply_decay(base_lam, step, reg_config):
   """
   Apply decay schedule to base_lam at the given (already-shifted) step.
   This is the original decay logic, now factored out so that
   compute_decayed_lambda() can shift the step before calling it.
   """
-  decay_type = gp_config.get('decay', 'none')
+  decay_type = reg_config.get('decay', 'none')
 
   if decay_type == 'none' or base_lam <= 0:
     return base_lam
 
-  decay_steps = gp_config.get('decay_steps', 100000)
-  min_lam = gp_config.get('min_lam', 0.0)
+  decay_steps = reg_config.get('decay_steps', 100000)
+  min_lam = reg_config.get('min_lam', 0.0)
 
   if decay_type == 'linear':
     progress = jnp.minimum(f32(step) / f32(decay_steps), 1.0)
@@ -51,8 +51,8 @@ def _apply_decay(base_lam, step, gp_config):
     decayed_lam = min_lam + (base_lam - min_lam) * decay_factor
 
   elif decay_type == 'step':
-    decay_interval = gp_config.get('decay_interval', 5000)
-    decay_factor = gp_config.get('decay_factor', 0.9)
+    decay_interval = reg_config.get('decay_interval', 5000)
+    decay_factor = reg_config.get('decay_factor', 0.9)
     num_decays = step // decay_interval
     decayed_lam = base_lam * jnp.power(f32(decay_factor), f32(num_decays))
     decayed_lam = jnp.maximum(decayed_lam, min_lam)
@@ -62,8 +62,8 @@ def _apply_decay(base_lam, step, gp_config):
     decayed_lam = jnp.maximum(decayed_lam, min_lam)
 
   elif decay_type == 'custom':
-    schedule_steps = gp_config.get('schedule_steps', [0])
-    schedule_values = gp_config.get('schedule_values', [0.0])
+    schedule_steps = reg_config.get('schedule_steps', [0])
+    schedule_values = reg_config.get('schedule_values', [0.0])
 
     is_placeholder = (
         len(schedule_steps) == 1 and schedule_steps[0] == 0 and
@@ -87,14 +87,15 @@ def _apply_decay(base_lam, step, gp_config):
   return decayed_lam
 
 
-def compute_decayed_lambda(base_lam, step, gp_config, env_to_opt_ratio=1.0):
+def compute_decayed_lambda(base_lam, step, reg_config, env_to_opt_ratio=1.0):
   """
-  Compute GP lambda with optional delayed activation and decay.
+  Compute a regularizer lambda with optional delayed activation and decay.
 
   Args:
     base_lam: Base lambda value from config (e.g. prior_lam or post_lam).
     step: Current optimizer step (self.opt.step).
-    gp_config: GP config dict. Uses 'start_step' (in env steps) to gate
+    reg_config: Config dict for the active regularizer arm (gp, vat or
+      noise). All three carry the same schedule key names. Uses 'start_step' (in env steps) to gate
       activation: lambda is 0 before start_step, then jumps to base_lam
       and any configured decay schedule runs from that point onward.
     env_to_opt_ratio: Conversion factor = train_ratio / (batch_size * batch_length).
@@ -106,14 +107,34 @@ def compute_decayed_lambda(base_lam, step, gp_config, env_to_opt_ratio=1.0):
   if base_lam <= 0:
     return base_lam
 
-  start_env = gp_config.get('start_step', 0)
+  start_env = reg_config.get('start_step', 0)
   start_opt = f32(start_env) * f32(env_to_opt_ratio)
   fstep = f32(step)
 
   effective_step = jnp.maximum(fstep - start_opt, 0)
-  decayed_lam = _apply_decay(base_lam, effective_step, gp_config)
+  decayed_lam = _apply_decay(base_lam, effective_step, reg_config)
 
   return jnp.where(fstep >= start_opt, decayed_lam, 0.0)
+
+
+def _lam_key(loss_name):
+  """Map a regularizer loss name to the config key holding its lambda."""
+  assert loss_name.endswith(('_prior', '_post')), loss_name
+  return 'prior_lam' if loss_name.endswith('_prior') else 'post_lam'
+
+
+def reg_loss_names(reg_typ, reg_config):
+  """Loss names the configured regularizer arm contributes to the loss dict.
+
+  Empty for 'none' and for 'sn' (a reparameterization, not a loss), and also
+  for the noise arm in 'injection' mode, which perturbs the forward pass
+  instead of adding a penalty.
+  """
+  names = rssm.RSSM.REG_LOSSES[reg_typ]
+  if reg_typ == 'noise' and reg_config.get('mode', 'consistency') != (
+      'consistency'):
+    return ()
+  return names
 
 
 class Agent(embodied.jax.Agent):
@@ -175,16 +196,23 @@ class Agent(embodied.jax.Agent):
     scales = self.config.loss_scales.copy()
     rec = scales.pop('rec')
     scales.update({k: rec for k in dec_space})
-    # Store gradient penalty config for dynamic lambda computation
-    self.gp_config = config.dyn.get(config.dyn.typ, {}).get('gp', {})
+    # Store the active smoothness regularizer's config for dynamic lambda
+    # computation. Exactly one arm can be active; rssm.RSSM._check_exclusive
+    # enforces that at construction, so this only has to find the live one.
+    dyncfg = config.dyn.get(config.dyn.typ, {})
+    self.reg_typ = dyncfg.get('reg', {}).get('typ', 'gp')
+    self.reg_config = dyncfg.get(self.reg_typ, {})
+    self._reg_losses = reg_loss_names(self.reg_typ, self.reg_config)
+    # Kept as an alias so anything still reaching for the GP config works.
+    self.gp_config = dyncfg.get('gp', {})
     batch_steps = config.batch_size * config.batch_length
     self._env_to_opt_ratio = config.train_ratio / batch_steps
-    # Add initial gradient penalty scales with lambda values from config
-    # These will be dynamically updated in the loss function based on step
-    if 'gp_prior' not in scales and self.gp_config.get('prior_lam', 0) > 0:
-      scales['gp_prior'] = self.gp_config['prior_lam']
-    if 'gp_post' not in scales and self.gp_config.get('post_lam', 0) > 0:
-      scales['gp_post'] = self.gp_config['post_lam']
+    # Seed the regularizer scales from config. They are recomputed each step in
+    # loss() so that start_step gating and the decay schedules apply.
+    for name in self._reg_losses:
+      lam = float(self.reg_config.get(_lam_key(name), 0.0))
+      if name not in scales and lam > 0:
+        scales[name] = lam
     self.scales = scales
 
   @property
@@ -342,34 +370,31 @@ class Agent(embodied.jax.Agent):
     # Gradient penalty losses are optional, so we check subset relationship
     missing_losses = set(losses.keys()) - set(self.scales.keys())
     missing_scales = set(self.scales.keys()) - set(losses.keys())
-    # Filter out optional gradient penalty losses from missing scales
-    optional_losses = {'gp_prior', 'gp_post'}
+    # Filter out the optional regularizer losses from missing scales. Every
+    # arm's names are optional, not just the active one's, so that switching
+    # arms cannot trip the assert.
+    optional_losses = {
+        n for names in rssm.RSSM.REG_LOSSES.values() for n in names}
     missing_scales_required = missing_scales - optional_losses
     assert not missing_losses, f"Unexpected losses: {missing_losses}"
     assert not missing_scales_required, f"Missing required losses: {missing_scales_required}"
-
+    
     # Compute dynamic scales for GP losses based on current step
     current_step = self.opt.step.read()
     dynamic_scales = dict(self.scales)  # Copy base scales
-
-    # Apply decay schedule to GP lambda values if configured
-    if 'gp_prior' in dynamic_scales:
-      base_prior_lam = self.gp_config.get('prior_lam', 0.0)
-      dynamic_scales['gp_prior'] = compute_decayed_lambda(
-          base_prior_lam, current_step, self.gp_config,
-          self._env_to_opt_ratio)
-    if 'gp_post' in dynamic_scales:
-      base_post_lam = self.gp_config.get('post_lam', 0.0)
-      dynamic_scales['gp_post'] = compute_decayed_lambda(
-          base_post_lam, current_step, self.gp_config,
-          self._env_to_opt_ratio)
+    
+    # Apply the start_step gate and decay schedule to the active arm's lambdas
+    for name in self._reg_losses:
+      if name in dynamic_scales:
+        base_lam = self.reg_config.get(_lam_key(name), 0.0)
+        dynamic_scales[name] = compute_decayed_lambda(
+            base_lam, current_step, self.reg_config, self._env_to_opt_ratio)
 
     # Log decayed lambda values for monitoring
-    if 'gp_prior' in losses:
-      metrics['gp_prior_lam'] = dynamic_scales.get('gp_prior', 0.0)
-    if 'gp_post' in losses:
-      metrics['gp_post_lam'] = dynamic_scales.get('gp_post', 0.0)
-
+    for name in self._reg_losses:
+      if name in losses:
+        metrics[f'{name}_lam'] = dynamic_scales.get(name, 0.0)
+    
     metrics.update({f'loss/{k}': v.mean() for k, v in losses.items()})
     loss = sum([v.mean() * dynamic_scales[k] for k, v in losses.items() if k in dynamic_scales])
 
@@ -404,11 +429,19 @@ class Agent(embodied.jax.Agent):
         except KeyError:
           print(f'Skipping gradnorm summary for missing loss: {key}')
 
-    # Open loop
-    firsthalf = lambda xs: jax.tree.map(lambda x: x[:RB, :T // 2], xs)
-    secondhalf = lambda xs: jax.tree.map(lambda x: x[:RB, T // 2:], xs)
-    dyn_carry = jax.tree.map(lambda x: x[:RB], dyn_carry)
-    dec_carry = jax.tree.map(lambda x: x[:RB], dec_carry)
+    # Open loop. The rollout below is the expensive part of report(): an
+    # observe over the first half, an imagine over the second, and two decoder
+    # passes. It feeds both the open-loop metrics and the video summaries, so
+    # it is skipped only when neither is wanted. report_openloop defaults to
+    # False for training, where these metrics are not consumed; the analysis
+    # scripts that call report() directly turn it back on.
+    openloop = self.config.get('report_openloop', True)
+    if not (openloop or self.dec.imgkeys):
+      carry = (*new_carry, {k: data[k][:, -1] for k in self.act_space})
+      return carry, metrics
+
+    firsthalf = lambda xs: jax.tree.map(lambda x: x[:, :T // 2], xs)
+    secondhalf = lambda xs: jax.tree.map(lambda x: x[:, T // 2:], xs)
     dyn_carry, _, obsfeat = self.dyn.observe(
         dyn_carry, firsthalf(outs['tokens']), firsthalf(prevact),
         firsthalf(obs['is_first']), training=False)
@@ -420,11 +453,121 @@ class Agent(embodied.jax.Agent):
         dec_carry, imgfeat, jnp.zeros_like(secondhalf(obs['is_first'])),
         training=False)
 
+    def add_report_metric(name, value, max_items=128):
+      value = jnp.asarray(value)
+      if value.shape == ():
+        metrics[name] = value
+      elif value.size == 1:
+        metrics[name] = value.reshape(())
+      elif value.size <= max_items:
+        for index in np.ndindex(value.shape):
+          suffix = '/'.join(map(str, index))
+          metrics[f'{name}/{suffix}'] = value[index]
+      else:
+        metrics[f'{name}/mean'] = value.mean()
+        metrics[f'{name}/std'] = value.std()
+        metrics[f'{name}/min'] = value.min()
+        metrics[f'{name}/max'] = value.max()
+
+    def add_scalar_sequence_metrics(base, key, error):
+      error = error.reshape((*error.shape[:2], -1))
+      metrics[f'{base}/{key}'] = error.mean()
+      metrics[f'{base}_by_horizon/{key}'] = error.mean((0, 2))
+      if error.size <= 10000:
+        metrics[f'{base}_by_sample_horizon_dim/{key}'] = error
+      else:
+        add_report_metric(f'{base}_by_sample_horizon_dim/{key}', error)
+
+    # Vector open-loop prediction errors over the imagined second half.
+    for key in (self.dec.veckeys if openloop else []):
+      space, value = self.obs_space[key], secondhalf(obs[key])
+      target = f32(value) / 255 if isimage(space) else value
+      loss = imgrecons[key].loss(sg(target))
+      loss = loss.reshape((*loss.shape[:2], -1))
+      metrics[f'openloop_loss/{key}'] = loss.mean()
+      add_report_metric(
+          f'openloop_loss_by_horizon/{key}', loss.mean((0, 2)))
+      add_report_metric(
+          f'openloop_loss_by_dim/{key}', loss.mean((0, 1)))
+      add_report_metric(
+          f'openloop_loss_by_horizon_dim/{key}', loss.mean(0))
+      add_report_metric(
+          f'openloop_loss_by_sample_horizon_dim/{key}', loss)
+      if jnp.issubdtype(value.dtype, jnp.floating):
+        pred = imgrecons[key].pred()
+        pred = nn.symexp(pred) if self.dec.symlog else pred
+        error = jnp.square(pred - f32(value))
+        error = error.reshape((*error.shape[:2], -1))
+        metrics[f'openloop_mse/{key}'] = error.mean()
+        add_report_metric(
+            f'openloop_mse_by_horizon/{key}', error.mean((0, 2)))
+        add_report_metric(
+            f'openloop_mse_by_dim/{key}', error.mean((0, 1)))
+        add_report_metric(
+            f'openloop_mse_by_horizon_dim/{key}', error.mean(0))
+        add_report_metric(
+            f'openloop_mse_by_sample_horizon_dim/{key}', error)
+
+    # Reward, continuation and latent-drift diagnostics over the imagined
+    # second half. Only computed when open-loop reporting is enabled.
+    if openloop:
+      reward_target = f32(secondhalf(obs['reward']))
+      reward_dist = self.rew(self.feat2tensor(imgfeat), 2)
+      reward_loss = reward_dist.loss(sg(reward_target))
+      reward_pred = reward_dist.pred()
+      reward_error = jnp.square(reward_pred - reward_target)
+      metrics['openloop_loss/reward'] = reward_loss.mean()
+      metrics['openloop_loss_by_horizon/reward'] = reward_loss.mean(0)
+      add_scalar_sequence_metrics('openloop_mse', 'reward', reward_error)
+      reward_return_error = jnp.square(
+          jnp.cumsum(reward_pred, 1) - jnp.cumsum(reward_target, 1))
+      metrics['openloop_return_mse/reward'] = reward_return_error.mean()
+      metrics['openloop_return_mse_by_horizon/reward'] = (
+          reward_return_error.mean(0))
+
+      continuation_target = f32(~secondhalf(obs['is_terminal']))
+      if self.config.contdisc:
+        continuation_target *= 1 - 1 / self.config.horizon
+      continuation_dist = self.con(self.feat2tensor(imgfeat), 2)
+      continuation_loss = continuation_dist.loss(sg(continuation_target))
+      continuation_pred = continuation_dist.prob(1)
+      continuation_error = jnp.square(continuation_pred - continuation_target)
+      metrics['openloop_loss/continuation'] = continuation_loss.mean()
+      metrics['openloop_loss_by_horizon/continuation'] = (
+          continuation_loss.mean(0))
+      add_scalar_sequence_metrics(
+          'openloop_mse', 'continuation', continuation_error)
+
+      # Latent open-loop drift against this model's posterior on the true future.
+      postfeat = secondhalf(outs['repfeat'])
+      deter_error = jnp.square(imgfeat['deter'] - postfeat['deter'])
+      metrics['openloop_latent_deter_mse'] = deter_error.mean()
+      metrics['openloop_latent_deter_mse_by_horizon'] = (
+          deter_error.mean((0, 2)))
+      add_report_metric(
+          'openloop_latent_deter_mse_by_sample_horizon_dim', deter_error)
+      stoch_kl = self.dyn._dist(sg(postfeat['logit'])).kl(
+          self.dyn._dist(imgfeat['logit']))
+      metrics['openloop_latent_stoch_kl/post_prior'] = stoch_kl.mean()
+      metrics['openloop_latent_stoch_kl_by_horizon/post_prior'] = (
+          stoch_kl.mean(0))
+      metrics['openloop_latent_stoch_kl_by_sample_horizon/post_prior'] = (
+          stoch_kl)
+      post_entropy = self.dyn._dist(postfeat['logit']).entropy()
+      prior_entropy = self.dyn._dist(imgfeat['logit']).entropy()
+      metrics['openloop_latent_stoch_entropy/post'] = post_entropy.mean()
+      metrics['openloop_latent_stoch_entropy/prior'] = prior_entropy.mean()
+      metrics['openloop_latent_stoch_entropy_by_horizon/post'] = (
+          post_entropy.mean(0))
+      metrics['openloop_latent_stoch_entropy_by_horizon/prior'] = (
+          prior_entropy.mean(0))
+
     # Video preds
     for key in self.dec.imgkeys:
       assert obs[key].dtype == jnp.uint8
       true = obs[key][:RB]
-      pred = jnp.concatenate([obsrecons[key].pred(), imgrecons[key].pred()], 1)
+      pred = jnp.concatenate([
+          obsrecons[key].pred()[:RB], imgrecons[key].pred()[:RB]], 1)
       pred = jnp.clip(pred * 255, 0, 255).astype(jnp.uint8)
       error = ((i32(pred) - i32(true) + 255) / 2).astype(np.uint8)
       video = jnp.concatenate([true, pred, error], 2)

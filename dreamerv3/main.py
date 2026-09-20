@@ -2,7 +2,15 @@ import importlib
 import os
 import pathlib
 import sys
+import warnings
 from functools import partial as bind
+
+warnings.filterwarnings(
+    'ignore',
+    message=r'`product` is deprecated as of NumPy 1\.25\.0.*',
+    category=DeprecationWarning,
+    module=r'dm_control\.rl\.control',
+)
 
 folder = pathlib.Path(__file__).parent
 sys.path.insert(0, str(folder.parent))
@@ -152,6 +160,46 @@ def make_agent(config):
   ))
 
 
+
+class SummarizeArrays:
+  """Make a strict logger output tolerate the arrays Agent.report() returns.
+
+  Agent.report() deliberately returns raw per-horizon and per-sample arrays,
+  because the offline analysis scripts (openloop_proprio_analysis.py,
+  posterior_entropy_diagnostics.py) call report() directly and consume them.
+  Most logger sinks accept only scalars, strings and uint8 images or videos:
+  `scope` raises NotImplementedError on anything else, and JSONLOutput drops it
+  silently. Either way the values never reach a log.
+
+  This wrapper replaces such a value with mean/std/min/max scalars, so training
+  logs stay writable without changing what report() hands back to analysis.
+  """
+
+  def __init__(self, output):
+    self.output = output
+
+  def __call__(self, summaries):
+    out = []
+    for step, name, value in summaries:
+      if isinstance(value, str):
+        out.append((step, name, value))
+        continue
+      value = np.asarray(value)
+      loggable = value.ndim == 0 or (
+          value.dtype == np.uint8 and value.ndim in (3, 4))
+      if loggable:
+        out.append((step, name, value))
+      elif value.size:
+        for suffix, fn in (
+            ('mean', np.mean), ('std', np.std),
+            ('min', np.min), ('max', np.max)):
+          out.append((step, f'{name}/{suffix}', np.asarray(fn(value))))
+    self.output(tuple(out))
+
+  def __getattr__(self, name):
+    return getattr(self.output, name)   # close(), wait(), ...
+
+
 def make_logger(config):
   step = elements.Counter()
   logdir = config.logdir
@@ -182,13 +230,20 @@ def make_logger(config):
       outputs.append(elements.logger.ScopeOutput(elements.Path(logdir)))
     else:
       raise NotImplementedError(output)
-
+  
   # ---- add tqdm progress bar here ----
   total_steps = int(config.run.get('steps', 0)) if isinstance(config.run, dict) else int(config.run.steps)
   if total_steps > 0 and int(getattr(config, 'replica', 0)) == 0:  # show only on replica 0
     desc = str(getattr(config, 'task', 'training'))
     outputs.append(TqdmOutput(total_steps, desc=desc))
   # ------------------------------------
+
+  # Strict sinks cannot serialise the arrays report() returns; summarise for
+  # them rather than crashing (scope) or silently dropping (jsonl).
+  outputs = [
+      SummarizeArrays(o) if isinstance(
+          o, (elements.logger.JSONLOutput, elements.logger.ScopeOutput)) else o
+      for o in outputs]
 
   logger = elements.Logger(step, outputs, multiplier)
   return logger
@@ -234,6 +289,8 @@ def make_env(config, index, **overrides):
       'dm': 'embodied.envs.from_dmenv:FromDM',
       'crafter': 'embodied.envs.crafter:Crafter',
       'dmc': 'embodied.envs.dmc:DMC',
+      'metaworld': 'embodied.envs.metaworld:MetaWorld',
+      'maniskill': 'embodied.envs.maniskill:ManiSkill',
       'atari': 'embodied.envs.atari:Atari',
       'atari100k': 'embodied.envs.atari:Atari',
       'dmlab': 'embodied.envs.dmlab:DMLab',

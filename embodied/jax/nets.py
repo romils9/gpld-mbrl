@@ -251,6 +251,112 @@ class Linear(nj.Module):
     return init(self.winit)(*args, **kwargs) * self.outscale
 
 
+class SNLinear(Linear):
+  """Linear layer with a spectrally normalized kernel (Miyato et al. 2018).
+
+  Default (project=True) is the Lipschitz projection of Gouk et al. 2021:
+  W_bar = W * min(1, coeff/sigma(W)), so the constraint activates only once
+  sigma exceeds coeff and layers below it are left untouched.
+
+  project=False is Miyato et al. 2018 (SNGAN): W_bar = coeff * W / sigma(W),
+  which divides ALWAYS, pinning sigma to coeff. That is the canonical form but
+  it is wrong for this architecture: sigma(obslogit) is ~2.4 at initialization
+  and ~111 in a trained model, so any cap in the useful range multiplies the
+  init weights by 8-50x. Measured at coeff_out=20, the dyn/rep losses start at
+  104.7 instead of 10.5 -- saturated posteriors before the constraint has said
+  anything about smoothness. SNGAN can divide always because there the target
+  is sigma ~ 1, near the init scale. Kept for an appendix cell.
+
+  Stateless by necessity. The usual formulation amortizes the power iteration
+  by carrying u across steps, which is not available here: nj.grad() in
+  embodied/jax/opt.py differentiates every value under the model modules, so a
+  stored u would be handed gradients and optimizer updates like a weight. So
+  sigma is re-estimated from a fixed deterministic start on every call, which
+  needs more iterations but is a pure function of W -- no state, no RNG draw
+  (an extra draw would shift the shared nj.seed() stream for every later
+  module), and identical in train, eval and imagination.
+
+  Underestimating sigma under-constrains the layer, so the default is set from
+  measured convergence (fraction of the true sigma recovered):
+
+      matrix                     sigma1/sigma2    k=8    k=16   k=32   k=64
+      init (2304, 256)               1.006      0.967   0.986  0.995  0.999
+      init (256, 512)                1.011      0.942   0.976  0.995  0.999
+      trained obs0 (2304, 256)       1.031      0.994   0.997  1.000  1.000
+      trained obslogit (256, 512)    4.452      1.000   1.000  1.000  1.000
+
+  Freshly initialized matrices have nearly flat spectra and converge slowest,
+  so k=32 (<= 0.5% error everywhere) is the default. Each iteration is two
+  matrix-vector products, negligible beside the layer's own matmul.
+
+  Gradients follow the paper: u and v are constants, and sigma = v^T W u is
+  differentiated through W only.
+  """
+
+  # ModuleMeta reads cls.__annotations__, which on a subclass holds only the
+  # names declared here, so Linear's fields must be repeated verbatim or they
+  # vanish from _fields and every access raises KeyError.
+  bias: bool = True
+  winit: str | Callable = Initializer('trunc_normal')
+  binit: str | Callable = Initializer('zeros')
+  outscale: float = 1.0
+  coeff: float = 1.0
+  iters: int = 32
+  eps: float = 1e-12
+  project: bool = True
+
+  def __call__(self, x):
+    ensure_dtypes(x)
+    size = math.prod(self.units)
+    shape = (x.shape[-1], size)
+    kernel = self.value('kernel', self._scaled_winit, shape)
+    kernel = self._normalize(f32(kernel)).astype(x.dtype)
+    x = x @ kernel
+    if self.bias:
+      x += self.value('bias', init(self.binit), size).astype(x.dtype)
+    x = x.reshape((*x.shape[:-1], *self.units))
+    return x
+
+  def _sigma(self, w):
+    """sigma(W) by power iteration, with the singular vectors held constant."""
+    u = jnp.ones((w.shape[1],), f32) / jnp.sqrt(f32(w.shape[1]))
+    wsg = jax.lax.stop_gradient(w)
+    v = wsg @ u
+    for _ in range(max(1, self.iters)):
+      v = wsg @ u
+      v = v / (jnp.linalg.norm(v) + self.eps)
+      u = wsg.T @ v
+      u = u / (jnp.linalg.norm(u) + self.eps)
+    return jnp.einsum('i,ij,j->', v, w, u)
+
+  def _scale_for(self, sigma):
+    scale = self.coeff / (jnp.abs(sigma) + self.eps)
+    if self.project:
+      scale = jnp.minimum(1.0, scale)
+    return scale
+
+  def _normalize(self, w):
+    sigma = self._sigma(w)
+    return w * self._scale_for(sigma)
+
+  def report(self, indim):
+    """sigma(W), the applied scale, and whether the cap is binding.
+
+    In projection mode the cap does nothing until sigma exceeds coeff, so the
+    cells of a coeff sweep differ in WHEN they start constraining as well as in
+    how hard. Logging sigma makes that visible instead of inferred.
+    """
+    size = math.prod(self.units)
+    w = f32(self.value('kernel', self._scaled_winit, (indim, size)))
+    sigma = jax.lax.stop_gradient(self._sigma(w))
+    scale = self._scale_for(sigma)
+    return {
+        'sigma': jnp.abs(sigma),
+        'scale': scale,
+        'binding': f32(jnp.abs(sigma) > self.coeff),
+    }
+
+
 class BlockLinear(nj.Module):
 
   bias: bool = True
@@ -364,6 +470,11 @@ class Norm(nj.Module):
   eps: float = 1e-4
   scale: bool = True
   shift: bool = True
+  # Clips the learnable gain to (lo, hi). Empty means no clipping, which is
+  # the default everywhere. Spectral normalization sets it: capping sigma(W)
+  # bounds nothing if the gain right after it is free to grow and undo the
+  # constraint.
+  clip: tuple = ()
 
   def __init__(self, impl):
     if '1em' in impl:
@@ -401,7 +512,10 @@ class Norm(nj.Module):
   def _scale(self, shape, dtype):
     if not self.scale:
       return jnp.ones(shape, dtype)
-    return self.value('scale', jnp.ones, shape, f32).astype(dtype)
+    value = self.value('scale', jnp.ones, shape, f32)
+    if self.clip:
+      value = jnp.clip(value, self.clip[0], self.clip[1])
+    return value.astype(dtype)
 
   def _shift(self, shape, dtype):
     if not self.shift:
@@ -667,3 +781,4 @@ class GRU(nj.Module):
     update = jax.nn.sigmoid(update + self.update_bias)
     carry = output = update * cand + (1 - update) * carry
     return carry, output
+

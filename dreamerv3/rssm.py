@@ -13,6 +13,62 @@ f32 = jnp.float32
 sg = jax.lax.stop_gradient
 
 
+# Defaults for the smoothness-regularizer config blocks. configs.yaml supplies
+# all of these; the copies here keep the module constructible on its own (tests,
+# analysis scripts) and document the expected keys in one place.
+DEFAULT_GP = dict(
+    prior_lam=0.0, post_lam=0.0, sample_frac=0.25, every=1, rng_stream='gp',
+    use_logits=True, gp_rows=32, gp_rows_random=False, gp_probes=1,
+    gp_probe_unroll=True)
+
+DEFAULT_REG = dict(typ='gp')
+
+# coeff_out is the ONLY knob that constrains the function. Measured on trained
+# size12m proprio weights: scaling dyn/obs0/kernel by 0.1x or 10x changes the
+# posterior logits by < 5e-4 relative, because obs0 is followed immediately by
+# RMSNorm, which is scale-invariant (RMSNorm(a*z) == RMSNorm(z)). So spectral
+# normalization of any hidden layer is vacuous here -- it alters optimizer
+# dynamics only. obslogit has no norm after it, so its scale survives: halving
+# it moves the logits by 0.5 relative.
+#
+# coeff (hidden layers) is kept only for the appendix control that demonstrates
+# that vacuity, and requires allow_hidden_only to run without coeff_out.
+# The gain clip is the second real lever: sigma(W) bounds nothing if the
+# RMSNorm gain right after it can grow past 1.
+#
+# The two caps are separate because the layers sit at very different scales in
+# a trained model (sigma(obs0) ~ 4-5, sigma(obslogit) ~ 110-150). The logit
+# layer's scale is also the softmax temperature, so forcing it to 1 (Miyato's
+# c=1) would confound smoothness with sharpness -- the confound the entropy
+# diagnostics exist to separate.
+# project=True (default) is the Gouk projection: cap only, so the constraint
+# activates only when sigma exceeds the coefficient. project=False is Miyato's
+# always-divide, which pins sigma but multiplies init weights by 8-50x here
+# (sigma(obslogit) ~2.4 at init vs ~111 trained) and starts training with
+# saturated posteriors; appendix only. See nets.SNLinear.
+DEFAULT_SN = dict(
+    coeff=0.0, coeff_out=0.0, iters=32, project=True, prior=False, post=True,
+    clip_norm_scale=True, norm_scale_lo=0.0, allow_hidden_only=False,
+    eps=1e-12)
+
+# The schedule keys (start_step, decay, ...) are named exactly as in the gp
+# block so that agent.compute_decayed_lambda() works unchanged for every arm.
+_SCHEDULE = dict(
+    start_step=0, decay='none', decay_steps=100000, min_lam=0.0,
+    decay_interval=5000, decay_factor=0.9, schedule_steps=[0],
+    schedule_values=[0.0])
+
+DEFAULT_VAT = dict(
+    prior_lam=0.0, post_lam=0.0, eps=1.0, eps_mode='relative', mode='finite_diff',
+    xi=0.3, xi_mode='relative_to_x', power_iters=1, sample_frac=0.25, **_SCHEDULE)
+
+DEFAULT_NOISE = dict(
+    mode='consistency', prior_lam=0.0, post_lam=0.0, prior=True, post=True,
+    sigma=0.1,
+    sigma_mode='relative', perturb_imagine=False, sample_frac=0.25,
+    **_SCHEDULE)
+
+
 class RSSM(nj.Module):
 
   deter: int = 4096
@@ -30,18 +86,109 @@ class RSSM(nj.Module):
   absolute: bool = False
   blocks: int = 8
   free_nats: float = 1.0
-  gp: dict = None
+  gp: dict = {}
+  reg: dict = {}
+  sn: dict = {}
+  vat: dict = {}
+  noise: dict = {}
+
+  # Loss names contributed by each regularizer arm. 'sn' is absent because
+  # spectral normalization is a reparameterization, not a loss term.
+  REG_LOSSES = {
+      'none': (),
+      'gp': ('gp_prior', 'gp_post'),
+      'sn': (),
+      'vat': ('vat_prior', 'vat_post'),
+      'noise': ('noise_prior', 'noise_post'),
+  }
 
   def __init__(self, act_space, **kw):
     assert self.deter % self.blocks == 0
     self.act_space = act_space
     self.kw = kw
-    # Extract gradient penalty config if provided
-    if self.gp is None:
-      self.gp = dict(
-          prior_lam=0.0, post_lam=0.0, sample_frac=0.25,
-          every=1, rng_stream='gp', use_logits=True,
-          gp_rows=32, gp_rows_random=False)
+    # Module fields are read-only properties, so the arm configs are
+    # normalized into private attributes rather than assigned back.
+    fill = lambda defaults, given: {**defaults, **(given or {})}
+    self._gp = fill(DEFAULT_GP, self.gp)
+    self._reg = fill(DEFAULT_REG, self.reg)
+    self._sn = fill(DEFAULT_SN, self.sn)
+    self._vat = fill(DEFAULT_VAT, self.vat)
+    self._noise = fill(DEFAULT_NOISE, self.noise)
+    # Spectral normalization is a reparameterization, so like injection it is
+    # resolved once here into Python bools. When the arm is off these are
+    # False, no SNLinear is ever constructed, and the params tree, RNG stream
+    # and traced graph are identical to a run without this code.
+    sn_on = (
+        self._reg.get('typ') == 'sn' and (
+            float(self._sn['coeff']) > 0 or float(self._sn['coeff_out']) > 0))
+    self._sn_prior = sn_on and bool(self._sn['prior'])
+    self._sn_post = sn_on and bool(self._sn['post'])
+    # Injection perturbs the forward pass, so resolve its targets once here
+    # rather than per step. These are Python bools, so when the arm is off the
+    # perturbation sites below compile away entirely.
+    inject = (
+        self._reg.get('typ') == 'noise' and
+        self._noise['mode'] == 'injection' and
+        float(self._noise['sigma']) > 0)
+    self._inject_prior = inject and bool(self._noise['prior'])
+    self._inject_post = inject and bool(self._noise['post'])
+    self._check_exclusive()
+
+  def _check_exclusive(self):
+    """Exactly one smoothness regularizer may be active at a time.
+
+    Raises at construction rather than at the first training step, so a
+    misconfigured launch dies in seconds instead of hours in.
+    """
+    lams = lambda cfg: (
+        float(cfg.get('prior_lam', 0.0)) > 0 or
+        float(cfg.get('post_lam', 0.0)) > 0)
+    active = {
+        'gp': lams(self._gp),
+        'vat': lams(self._vat),
+        'noise': (
+            lams(self._noise) if self._noise['mode'] == 'consistency' else (
+                float(self._noise['sigma']) > 0 and
+                bool(self._noise['prior'] or self._noise['post']))),
+        'sn': (
+            (float(self._sn.get('coeff', 0.0)) > 0 or
+             float(self._sn.get('coeff_out', 0.0)) > 0) and
+            bool(self._sn.get('prior', False) or self._sn.get('post', True))),
+    }
+    live = sorted(k for k, v in active.items() if v)
+    if len(live) > 1:
+      raise ValueError(
+          'Only one smoothness regularizer may be active at a time, but '
+          f'{live} are all configured. Zero the lambdas (or sn.coeff) of the '
+          'arms you are not using.')
+
+    typ = self._reg['typ']
+    if typ not in self.REG_LOSSES:
+      raise ValueError(
+          f"Unknown reg.typ {typ!r}; expected one of "
+          f'{sorted(self.REG_LOSSES)}.')
+    if live and live != [typ]:
+      raise ValueError(
+          f"reg.typ is {typ!r} but {live[0]!r} is the arm that is actually "
+          f'configured. Set reg.typ to {live[0]!r}, or zero the {live[0]} '
+          'settings.')
+    if typ == 'sn':
+      has_out = float(self._sn.get('coeff_out', 0.0)) > 0
+      has_hidden = float(self._sn.get('coeff', 0.0)) > 0
+      if not (has_out or has_hidden):
+        raise ValueError(
+            'reg.typ=sn but both sn.coeff and sn.coeff_out are 0, so no layer '
+            'would be normalized and this would run as a silently '
+            'unregularized baseline. Set sn.coeff_out.')
+      if not has_out and not bool(self._sn.get('allow_hidden_only', False)):
+        raise ValueError(
+            'reg.typ=sn with only sn.coeff set constrains nothing: every '
+            'hidden layer is followed by RMSNorm, which is scale-invariant, '
+            'so the posterior logits are unchanged to < 5e-4 relative when '
+            'the hidden kernel is scaled by 10x. Set sn.coeff_out, or set '
+            'sn.allow_hidden_only=True to run this deliberately as the '
+            'appendix control.')
+    self._reg_typ = typ
 
   @property
   def entry_space(self):
@@ -86,11 +233,10 @@ class RSSM(nj.Module):
     action = nn.mask(action, ~reset)
     deter = self._core(deter, stoch, action)
     tokens = tokens.reshape((*deter.shape[:-1], -1))
-    x = tokens if self.absolute else jnp.concatenate([deter, tokens], -1)
-    for i in range(self.obslayers):
-      x = self.sub(f'obs{i}', nn.Linear, self.hidden, **self.kw)(x)
-      x = nn.act(self.act)(self.sub(f'obs{i}norm', nn.Norm, self.norm)(x))
-    logit = self._logit('obslogit', x)
+    post_in = (deter, tokens)
+    if training and self._inject_post:
+      post_in = self._inject(post_in)
+    logit = self._post_logits(*post_in)
     stoch = nn.cast(self._dist(logit).sample(seed=nj.seed()))
     carry = dict(deter=deter, stoch=stoch)
     feat = dict(deter=deter, stoch=stoch, logit=logit)
@@ -103,7 +249,10 @@ class RSSM(nj.Module):
       action = policy(sg(carry)) if callable(policy) else policy
       actemb = nn.DictConcat(self.act_space, 1)(action)
       deter = self._core(carry['deter'], carry['stoch'], actemb)
-      logit = self._prior(deter)
+      prior_in = (deter,)
+      if training and self._inject_prior and self._noise['perturb_imagine']:
+        prior_in = self._inject(prior_in)
+      logit = self._prior(*prior_in)
       stoch = nn.cast(self._dist(logit).sample(seed=nj.seed()))
       carry = nn.cast(dict(deter=deter, stoch=stoch))
       feat = nn.cast(dict(deter=deter, stoch=stoch, logit=logit))
@@ -127,7 +276,10 @@ class RSSM(nj.Module):
   def loss(self, carry, tokens, acts, reset, training):
     metrics = {}
     carry, entries, feat = self.observe(carry, tokens, acts, reset, training)
-    prior = self._prior(feat['deter'])
+    prior_in = (feat['deter'],)
+    if training and self._inject_prior:
+      prior_in = self._inject(prior_in)
+    prior = self._prior(*prior_in)
     post = feat['logit']
     dyn = self._dist(sg(post)).kl(self._dist(prior))
     rep = self._dist(post).kl(self._dist(sg(prior)))
@@ -137,14 +289,17 @@ class RSSM(nj.Module):
     losses = {'dyn': dyn, 'rep': rep}
     metrics['dyn_ent'] = self._dist(prior).entropy().mean()
     metrics['rep_ent'] = self._dist(post).entropy().mean()
-
-    # Lipschitz smoothness constraint using Hutchinson trick
-    if training and (self.gp['prior_lam'] > 0 or self.gp['post_lam'] > 0):
-      gp_losses, gp_metrics = self._gradient_penalty(
+    
+    # Smoothness regularizer. At most one arm is active, enforced at
+    # construction by _check_exclusive(). Spectral normalization contributes
+    # no loss term and so never appears here.
+    if training:
+      metrics.update(self._sn_metrics())
+      reg_losses, reg_metrics = self._regularizer(
           feat['deter'], tokens, acts, reset, training)
-      losses.update(gp_losses)
-      metrics.update(gp_metrics)
-
+      losses.update(reg_losses)
+      metrics.update(reg_metrics)
+    
     return carry, entries, losses, feat, metrics
 
   def _core(self, deter, stoch, action):
@@ -173,16 +328,70 @@ class RSSM(nj.Module):
     deter = update * cand + (1 - update) * deter
     return deter
 
+  def _linear(self, sn, out=False):
+    """Layer class and kwargs, swapping in SNLinear where the sn arm applies.
+
+    Returns plain nn.Linear whenever the arm is off, so the default path is
+    unchanged rather than merely equivalent.
+    """
+    kw = dict(**self.kw, outscale=self.outscale) if out else dict(self.kw)
+    coeff = float(self._sn['coeff_out'] if out else self._sn['coeff'])
+    if not sn or coeff <= 0:
+      return nn.Linear, kw
+    kw.update(
+        coeff=coeff, iters=int(self._sn['iters']),
+        eps=float(self._sn['eps']), project=bool(self._sn['project']))
+    return nn.SNLinear, kw
+
+  def _normkw(self, sn):
+    """Norm kwargs: clip the learnable gain when spectral norm is active.
+
+    Only the upper bound does any work: a gain above 1 multiplies the layer's
+    Lipschitz constant and undoes the spectral cap. A gain BELOW 1 can only
+    lower it, so norm_scale_lo defaults to 0 -- a floor would forbid the model
+    from down-weighting a unit, which is capacity the other arms keep and
+    which no Lipschitz claim needs.
+    """
+    if not sn or not self._sn['clip_norm_scale']:
+      return {}
+    return dict(clip=(float(self._sn['norm_scale_lo']), 1.0))
+
+  def _sn_metrics(self):
+    """sigma(W) of each spectrally normalized layer, plus whether it binds.
+
+    Empty for every other arm, so the metrics dict is untouched when sn is off.
+    The logit layers are the ones that matter; hidden layers appear only in the
+    appendix hidden-only configuration, where their sigma is not identifiable
+    anyway (RMSNorm is scale-invariant) and is logged for completeness.
+    """
+    out = {}
+    heads = []
+    if self._sn_post:
+      heads.append(('post', 'obslogit', self._sn_post))
+    if self._sn_prior:
+      heads.append(('prior', 'priorlogit', self._sn_prior))
+    for tag, name, on in heads:
+      cls, kw = self._linear(on, out=True)
+      if cls is not nn.SNLinear:
+        continue
+      lin = self.sub(name, cls, self.stoch * self.classes, **kw)
+      for key, value in lin.report(self.hidden).items():
+        out[f'sn_{tag}_{key}'] = value
+    return out
+
   def _prior(self, feat):
     x = feat
+    cls, kw = self._linear(self._sn_prior)
+    normkw = self._normkw(self._sn_prior)
     for i in range(self.imglayers):
-      x = self.sub(f'prior{i}', nn.Linear, self.hidden, **self.kw)(x)
-      x = nn.act(self.act)(self.sub(f'prior{i}norm', nn.Norm, self.norm)(x))
-    return self._logit('priorlogit', x)
+      x = self.sub(f'prior{i}', cls, self.hidden, **kw)(x)
+      x = nn.act(self.act)(self.sub(
+          f'prior{i}norm', nn.Norm, self.norm, **normkw)(x))
+    return self._logit('priorlogit', x, self._sn_prior)
 
-  def _logit(self, name, x):
-    kw = dict(**self.kw, outscale=self.outscale)
-    x = self.sub(name, nn.Linear, self.stoch * self.classes, **kw)(x)
+  def _logit(self, name, x, sn=False):
+    cls, kw = self._linear(sn, out=True)
+    x = self.sub(name, cls, self.stoch * self.classes, **kw)(x)
     return x.reshape(x.shape[:-1] + (self.stoch, self.classes))
 
   def _dist(self, logits):
@@ -190,54 +399,400 @@ class RSSM(nj.Module):
     out = embodied.jax.outs.Agg(out, 1, jnp.sum)
     return out
 
-  def _gradient_penalty(self, deter, tokens, acts, reset, training):
+  def _post_logits(self, deter, tokens):
+    """Posterior head q(z | h, e). Single definition shared by _observe() and
+    the gradient penalty, so the penalized map is the trained map."""
+    x = tokens if self.absolute else jnp.concatenate([deter, tokens], -1)
+    cls, kw = self._linear(self._sn_post)
+    normkw = self._normkw(self._sn_post)
+    for i in range(self.obslayers):
+      x = self.sub(f'obs{i}', cls, self.hidden, **kw)(x)
+      x = nn.act(self.act)(self.sub(
+          f'obs{i}norm', nn.Norm, self.norm, **normkw)(x))
+    return self._logit('obslogit', x, self._sn_post)
+
+  def _probs(self, logits):
+    """Categorical probabilities after unimix -- the map the GP penalizes."""
+    cat = embodied.jax.outs.Categorical(logits, self.unimix)
+    return jax.nn.softmax(cat.logits, axis=-1)
+
+  def _prior_probs(self, deter):
+    return self._probs(self._prior(deter))
+
+  def _post_probs(self, deter, tokens):
+    return self._probs(self._post_logits(deter, tokens))
+
+  def _row_energies(self, probs_fn, primals, rows, eps, unroll=False):
+    """Hutchinson estimates of the per-row Jacobian energy ||J_i||_F^2.
+
+    Args:
+      probs_fn: maps primals to probabilities [sample, stoch, classes].
+      primals: tuple of inputs to differentiate with respect to.
+      rows: stochastic rows to penalize, shape [num_rows].
+      eps: Rademacher probes, [num_rows, num_probes, sample, classes].
+      unroll: vmap the probe axis instead of scanning it. Faster, but holds
+        all num_probes cotangents live at once.
+
+    Returns:
+      Per-probe energies, [num_rows, num_probes, sample]. Averaging the probe
+      axis gives the m-probe estimate; its spread is the estimator variance.
+
+    The primal forward does not depend on the row index, so JAX keeps it
+    unbatched under the row vmap and reuses one linearization for every probe:
+    one forward pass, num_rows * num_probes backward passes.
     """
-    Compute Lipschitz smoothness constraint using Hutchinson trick.
+    def per_row(row, eps_row):
+      fn = lambda *xs: probs_fn(*xs)[:, row, :]
+      _, vjp = jax.vjp(fn, *primals)
+      one_probe = lambda e: sum(
+          jnp.sum(jnp.square(g), axis=-1) for g in vjp(e))
+      if unroll or eps_row.shape[0] == 1:
+        return jax.vmap(one_probe)(eps_row)
+      return jax.lax.map(one_probe, eps_row)
+    return jax.vmap(per_row)(rows, eps)
 
-    The Hutchinson trick approximates the Frobenius norm of the Jacobian
-    by computing vector-Jacobian products with random vectors.
+  def _sample_points(self, deter, tokens, reset, frac):
+    """Draw the subsample of (batch, time) points a penalty is evaluated on.
 
-    IMPORTANT: We compute gradient penalty on the categorical PROBABILITIES
-    (after applying unimix via embodied.jax.outs.Categorical), not raw logits.
-    This ensures we're penalizing the smoothness of the actual probability
-    distributions that the model outputs.
+    Shared by every loss-based arm so that `sample_frac` means the same thing
+    in each, which the ablation depends on.
 
-    The gradient penalty is computed for EACH of the 32 independent categorical
-    distributions separately using independent random vectors, then averaged:
-    GP = (1/stoch) * sum_i ||J_i||_F^2
-    where J_i is the Jacobian of row i's probability distribution.
+    nj.seed() pops from a shared reserve, so every extra call shifts the RNG
+    stream of all other modules in this step. Exactly one seed is drawn here
+    and callers derive what they need with jax.random.fold_in.
+    """
+    B, T = reset.shape
+    total_size = B * T
+    sample_size = max(1, int(total_size * frac))
+    rng = nj.seed()
+    indices = jax.random.choice(rng, total_size, (sample_size,), replace=False)
+    return dict(
+        shape=(B, T), total_size=total_size, sample_size=sample_size,
+        deter=deter.reshape((total_size, -1)),
+        tokens=tokens.reshape((total_size, -1)),
+        rng=rng, indices=indices, sample_norm=total_size / sample_size)
 
-    This per-row computation uses vmap to efficiently compute gradients for
-    each row with its own random vector, giving more accurate estimates than
-    computing the total and dividing.
+  def _scatter(self, per_sample, pts):
+    """Place per-sample penalties back into a [B, T] tensor.
 
-    For prior: gradient of probs(h) w.r.t. h (deter)
-    For posterior: gradient of probs([h, e]) w.r.t. [h, e] (deter and tokens)
+    Scaled by sample_norm so the mean over [B, T] is an unbiased estimate of
+    the penalty over the full batch rather than of the subsample.
+    """
+    full = jnp.zeros((pts['total_size'],), dtype=per_sample.dtype)
+    full = full.at[pts['indices']].set(per_sample * pts['sample_norm'])
+    return full.reshape(pts['shape'])
+
+  def _norms(self, xs):
+    """Per-example L2 norm over the concatenation of xs, shape [sample]."""
+    return jnp.sqrt(sum(
+        jnp.sum(jnp.square(f32(x)), axis=-1) for x in xs) + 1e-12)
+
+  def _unit(self, ds):
+    """Scale ds so their concatenation has unit L2 norm per example."""
+    inv = 1.0 / self._norms(ds)
+    return tuple((f32(d) * inv[:, None]).astype(d.dtype) for d in ds)
+
+  def _radius(self, xs, base, mode):
+    """Perturbation radius per example: relative to ||x||, or absolute."""
+    if mode == 'relative':
+      return base * self._norms(xs)
+    return jnp.full((xs[0].shape[0],), base, f32)
+
+  def _offset(self, xs, ds, radius):
+    """x + radius * d, with d already unit norm over the concatenation."""
+    return tuple(
+        (f32(x) + radius[:, None] * f32(d)).astype(x.dtype)
+        for x, d in zip(xs, ds))
+
+  def _kl(self, clean_logits, pert_logits):
+    """KL[ sg p(z|x) || p(z|x+r) ], summed over the stoch axis.
+
+    The same Agg-summed OneHot KL used for the dyn and rep losses, so the
+    perturbation penalties are measured in the units those losses already use
+    and unimix is handled identically.
+    """
+    return self._dist(sg(clean_logits)).kl(self._dist(pert_logits))
+
+  def _arm_heads(self, cfg, pts):
+    """Yield (loss_name, logits_fn, primals, rng) for each active head."""
+    idx = pts['indices']
+    if float(cfg.get('prior_lam', 0.0)) > 0:
+      yield ('prior', self._prior, (pts['deter'][idx],),
+             jax.random.fold_in(pts['rng'], 0))
+    if float(cfg.get('post_lam', 0.0)) > 0:
+      yield ('post', self._post_logits,
+             (pts['deter'][idx], pts['tokens'][idx]),
+             jax.random.fold_in(pts['rng'], 1))
+
+  def _noise_penalty(self, deter, tokens, acts, reset, training):
+    """Consistency penalty against a random perturbation (the VAT paper's RPT).
+
+    KL[ sg p(z|x) || p(z|x+r) ] with r drawn uniformly on the sphere of radius
+    sigma*||x||. Identical to the VAT penalty except that the direction is
+    random rather than adversarial, which is what makes it VAT's ablation.
+    """
+    cfg = self._noise
+    losses, metrics = {}, {}
+    pts = self._sample_points(deter, tokens, reset, cfg['sample_frac'])
+    for head, logits_fn, primals, key in self._arm_heads(cfg, pts):
+      name = f'noise_{head}'
+      radius = self._radius(primals, cfg['sigma'], cfg['sigma_mode'])
+      keys = jax.random.split(key, len(primals))
+      ds = self._unit([
+          jax.random.normal(k, x.shape, x.dtype)
+          for x, k in zip(primals, keys)])
+      kl = self._kl(logits_fn(*primals), logits_fn(*self._offset(
+          primals, ds, radius)))
+      losses[name] = self._scatter(kl, pts)
+      metrics[name] = kl.mean()
+      metrics[f'{name}_radius'] = radius.mean()
+    return losses, metrics
+
+  def _vat_penalty(self, deter, tokens, acts, reset, training):
+    """Virtual adversarial training (Miyato et al. 2018).
+
+    KL[ sg p(z|x) || p(z|x+r_adv) ] where r_adv is the worst-case perturbation
+    of norm eps*||x||, found by power iteration and then stop-gradiented: VAT
+    treats the direction as a constant, so the outer gradient does not
+    differentiate through the iteration that produced it.
+
+    Two schemes are available, selected by vat.mode.
+
+    'finite_diff' (default) is the paper's: d <- grad_r KL at r = xi*||x||*d.
+    xi is RELATIVE, so it is directly comparable to the compute dtype's unit
+    roundoff -- below that the step cannot survive the cast at the layer
+    boundary, and since the corruption is invisible in the loss the code
+    refuses to run there rather than produce plausible garbage. The realized
+    step's cosine against the intended one is logged as *_fd_fidelity.
+
+    'hvp' computes the exact Hessian-vector product of the KL at r=0 by
+    reverse-over-reverse (forward mode is unavailable: nets.ensure_dtypes is a
+    custom_vjp, which JAX cannot push a jvp through). This is what the finite
+    difference approximates in the limit, and the Hessian at r=0 is the Fisher
+    information matrix, so it is power iteration in the Fisher metric.
+
+    The exact version is NOT the better one, which is worth stating plainly
+    because it is counterintuitive. VAT maximizes KL at a finite radius eps,
+    and the KL surface there is not quadratic, so the Hessian's top eigenvector
+    is optimal only in the infinitesimal limit. A probe at finite xi captures
+    the higher-order structure and finds a genuinely more adversarial
+    direction. Measured at size12m geometry (tests/bench_vat_direction.py), KL
+    achieved at radius eps=0.1, one power iteration:
+
+        hvp (exact)          1.653     finite_diff xi=0.3   1.907
+        finite_diff xi=0.01  1.689     finite_diff xi=1.0   1.789
+        finite_diff xi=0.1   1.760     finite_diff xi=3.0   1.261
+
+    An interior optimum near xi ~ 3*eps, and float32 reproduces it to within
+    0.1%, so this is not a low-precision artifact. With power_iters=3 the
+    optimum moves to xi ~ eps (2.849 vs the exact HVP's 2.234): the more
+    iterations, the smaller the useful probe. Re-run the benchmark if eps or
+    the geometry changes.
+
+    Instead the iteration uses the exact Hessian-vector product of the KL at
+    r=0, which is what the finite difference was approximating in the first
+    place. The Hessian there is the Fisher information matrix, so this is
+    ordinary power iteration on the Fisher metric. It is dtype-robust because
+    no small step is ever taken in the forward pass: the cast's derivative is
+    exact even where its forward value rounds.
+
+    Where the GP penalizes the Frobenius energy of the Jacobian (all directions
+    equally, in probability space), this penalizes only the top direction, and
+    measures it in KL rather than Euclidean distance.
+    """
+    cfg = self._vat
+    losses, metrics = {}, {}
+    pts = self._sample_points(deter, tokens, reset, cfg['sample_frac'])
+    iters = max(1, int(cfg['power_iters']))
+    mode = cfg.get('mode', 'hvp')
+    assert mode in ('hvp', 'finite_diff'), mode
+    xi = float(cfg.get('xi', 0.05))
+    # xi is instrumentation, not a scientific knob: its only correct value is
+    # the one maximizing the KL achieved at radius eps, and that optimum TRACKS
+    # eps (see the docstring table). Left absolute, every change to eps quietly
+    # degrades the adversarial direction with no error and no metric moving --
+    # the arm just becomes a worse VAT. xi_mode='relative_to_eps' makes xi a
+    # multiplier on eps so the coupling is enforced rather than remembered.
+    # Default stays 'relative_to_x', so existing configs are unaffected.
+    xi_mode = cfg.get('xi_mode', 'relative_to_x')
+    assert xi_mode in ('relative_to_x', 'relative_to_eps'), xi_mode
+    if xi_mode == 'relative_to_eps':
+      # Both are relative to ||x||, so xi_eff = xi * eps makes the probe step
+      # exactly xi times the evaluation radius. That identity breaks if eps is
+      # absolute while xi is relative, so refuse the mixed-units case.
+      assert cfg.get('eps_mode', 'relative') == 'relative', (
+          "vat.xi_mode='relative_to_eps' requires vat.eps_mode='relative'; "
+          f"got eps_mode={cfg.get('eps_mode')!r}. With an absolute eps the "
+          'probe step and the radius are in different units.')
+      xi = xi * float(cfg['eps'])
+    if mode == 'finite_diff':
+      # Below the compute dtype's unit roundoff the step cannot survive the
+      # cast at the layer boundary at all, and the corruption is invisible in
+      # the loss. Refuse rather than produce plausible garbage.
+      roundoff = float(jnp.finfo(nn.COMPUTE_DTYPE).eps) / 2
+      assert xi > roundoff, (
+          f'vat.xi={xi} is below the {nn.COMPUTE_DTYPE.__name__} unit roundoff '
+          f'{roundoff:.2e}; the finite-difference step would be destroyed by '
+          'rounding. Raise xi or use vat.mode=hvp.')
+
+    for head, logits_fn, primals, key in self._arm_heads(cfg, pts):
+      name = f'vat_{head}'
+      clean = sg(logits_fn(*primals))
+
+      # Perturbations are carried in f32 and only cast at the layer boundary.
+      shift = lambda rs: logits_fn(*[
+          (f32(x) + r).astype(x.dtype) for x, r in zip(primals, rs)])
+      energy = lambda rs: self._kl(clean, shift(rs)).sum()
+      zeros = tuple(jnp.zeros(x.shape, f32) for x in primals)
+
+      def hvp(ds):
+        # Reverse-over-reverse: grad of <grad energy, d> is H @ d. Forward mode
+        # is unavailable because nets.ensure_dtypes is a custom_vjp, which JAX
+        # cannot push a jvp through; the gradient penalty already relies on the
+        # same reverse-over-reverse pattern through these layers.
+        inner = lambda rs: sum(
+            jnp.sum(g * d_) for g, d_ in zip(jax.grad(energy)(rs), ds))
+        return jax.grad(inner)(zeros)
+
+      def finite_diff(ds):
+        # The paper's update: d <- grad_r KL at r = xi*||x||*d. xi is relative,
+        # so it IS the relative perturbation size and can be compared directly
+        # against the compute dtype's unit roundoff.
+        step = xi * self._norms(primals)
+        return jax.grad(energy)(tuple(step[:, None] * d_ for d_ in ds))
+
+      iterate = finite_diff if mode == 'finite_diff' else hvp
+
+      keys = jax.random.split(key, len(primals))
+      d = self._unit([
+          f32(jax.random.normal(k, x.shape, f32))
+          for x, k in zip(primals, keys)])
+      d0 = d
+      for _ in range(iters):
+        d = self._unit(iterate(d))
+      d = sg(d)
+
+      if mode == 'finite_diff':
+        # Measure, rather than assume, how much of the step survives the cast
+        # to COMPUTE_DTYPE: cosine between the step we asked for and the one
+        # the layer actually saw. Well below 1 means rounding is corrupting
+        # the direction and this arm is drifting toward a random perturbation.
+        step = xi * self._norms(primals)
+        want = tuple(step[:, None] * di for di in d0)
+        got = tuple(
+            f32((f32(x) + r).astype(x.dtype)) - f32(x.astype(x.dtype))
+            for x, r in zip(primals, want))
+        num = sum(jnp.sum(a * b, axis=-1) for a, b in zip(want, got))
+        den = self._norms(want) * self._norms(got)
+        metrics[f'{name}_fd_fidelity'] = (num / den).mean()
+
+      radius = self._radius(primals, cfg['eps'], cfg['eps_mode'])
+      kl = self._kl(clean, shift(tuple(radius[:, None] * di for di in d)))
+      losses[name] = self._scatter(kl, pts)
+      metrics[name] = kl.mean()
+      metrics[f'{name}_radius'] = radius.mean()
+      # |cos| between the random init and the converged adversarial direction.
+      # Near 1 means the iteration never moved, which is what a degenerate
+      # power iteration looks like; it should sit well below 1.
+      cos = sum(jnp.sum(a * b, axis=-1) for a, b in zip(d0, d))
+      metrics[f'{name}_dir_cos_init'] = jnp.abs(cos).mean()
+
+    return losses, metrics
+
+  def _inject(self, xs):
+    """Additive Gaussian noise on head inputs (noise.mode='injection').
+
+    Unlike every penalty arm this perturbs the forward pass itself: the noisy
+    logits produce a noisy stoch that lands in the carry and feeds _core at the
+    next step, so the perturbation compounds through the recurrence and the
+    dyn/rep KLs see it. It therefore covers the whole batch -- sample_frac does
+    not apply and sigma alone sets the dose. In 'relative' mode sigma is scaled
+    by the per-example RMS of the input, elementwise, as is standard for noise
+    injection; the consistency mode instead uses a fixed-radius direction to
+    match VAT's geometry.
+    """
+    cfg = self._noise
+    keys = jax.random.split(nj.seed(), len(xs))
+    out = []
+    for x, k in zip(xs, keys):
+      d = jax.random.normal(k, x.shape, x.dtype)
+      if cfg['sigma_mode'] == 'relative':
+        scale = cfg['sigma'] * jnp.sqrt(jnp.mean(
+            jnp.square(f32(x)), axis=-1, keepdims=True))
+      else:
+        scale = jnp.asarray(cfg['sigma'], f32)
+      out.append((f32(x) + scale * f32(d)).astype(x.dtype))
+    return tuple(out)
+
+  def _regularizer(self, deter, tokens, acts, reset, training):
+    """Dispatch to the configured smoothness regularizer.
+
+    Returns empty dicts when the selected arm is inactive, which is the case
+    for reg.typ 'none', for 'sn' (a reparameterization, handled inside the
+    layers), and for any arm whose lambdas are zero. Consuming no RNG on that
+    path matters: nj.seed() pops from a shared reserve, so an extra draw here
+    would shift the key every later module receives in the same step.
+    """
+    typ = self._reg_typ
+    lam = lambda cfg: (
+        float(cfg.get('prior_lam', 0.0)) > 0 or
+        float(cfg.get('post_lam', 0.0)) > 0)
+
+    if typ == 'gp' and lam(self._gp):
+      return self._gradient_penalty(deter, tokens, acts, reset, training)
+
+    if typ == 'noise' and self._noise['mode'] == 'consistency' and lam(
+        self._noise):
+      return self._noise_penalty(deter, tokens, acts, reset, training)
+
+    if typ == 'vat' and lam(self._vat):
+      return self._vat_penalty(deter, tokens, acts, reset, training)
+
+    return {}, {}
+
+  def _gradient_penalty(self, deter, tokens, acts, reset, training):
+    """Lipschitz smoothness constraint via the Hutchinson estimator.
+
+    Penalizes the Frobenius energy of the Jacobian of the categorical
+    PROBABILITIES (after unimix), not the raw logits, so the smoothed object is
+    the distribution the model actually outputs.
+
+    Each of the `stoch` independent categoricals is estimated separately with
+    its own probes and the results are averaged over the selected rows:
+
+      GP = (1 / num_rows) * sum_i ||J_i||_F^2
+
+    With `gp_probes = m > 1` each row averages m independent Rademacher probes.
+    The estimate stays unbiased and its variance is divided by exactly m.
+
+    Prior:     d probs(h) / d h
+    Posterior: d probs(h, e) / d (h, e), with both contributions summed.
     """
     losses = {}
     metrics = {}
 
-    B, T = reset.shape
-    # Sample a fraction of the batch for gradient penalty computation
-    sample_size = max(1, int(B * T * self.gp['sample_frac']))
-    total_size = B * T
+    pts = self._sample_points(deter, tokens, reset, self._gp['sample_frac'])
+    B, T = pts['shape']
+    total_size = pts['total_size']
+    sample_size = pts['sample_size']
+    deter_flat, tokens_flat = pts['deter'], pts['tokens']
+    rng, indices = pts['rng'], pts['indices']
+    sample_norm = pts['sample_norm']
 
-    # Flatten batch and time dimensions
-    deter_flat = deter.reshape((total_size, -1))
-    tokens_flat = tokens.reshape((total_size, -1))
-
-    # Sample indices
-    rng = nj.seed()
-    indices = jax.random.choice(rng, total_size, (sample_size,), replace=False)
-
-    # Sample Rademacher random vectors (±1) for Hutchinson trick
     rng_prior = jax.random.fold_in(rng, 0)
     rng_post = jax.random.fold_in(rng, 1)
     rng_rows = jax.random.fold_in(rng, 2)
 
-    # Partial smoothness: determine which rows to penalize
-    gp_rows_cfg = self.gp.get('gp_rows', 32)
-    gp_rows_random = self.gp.get('gp_rows_random', False)
+    gp_rows_cfg = self._gp.get('gp_rows', 32)
+    gp_rows_random = self._gp.get('gp_rows_random', False)
+    num_probes = max(1, int(self._gp.get('gp_probes', 1)))
+    # True vmaps the probe axis, False scans it with lax.map. True is the
+    # default because it measured faster *and* smaller: the penalty is a double
+    # backprop, and reverse mode through a scan retains every iteration's
+    # residuals anyway, so scanning saves no memory and only adds bookkeeping.
+    # Measured on dmc_proprio size12m: 1.21x faster at m=4 and 1.54x at m=16,
+    # using 0.6 GB and 2.4 GB less. No effect at m=1, which vmaps either way.
+    probe_unroll = bool(self._gp.get('gp_probe_unroll', True))
 
     def _select_row_indices(stoch_dim, rng_key):
       """Return (selected_indices, num_rows) for the GP computation."""
@@ -250,123 +805,51 @@ class RSSM(nj.Module):
       else:
         return jnp.arange(num_rows), num_rows
 
+    def _probes(rng_key, num_rows, classes_dim, dtype):
+      """Rademacher probes, [num_rows, num_probes, sample_size, classes]."""
+      keys = jax.random.split(rng_key, num_rows)
+      if num_probes == 1:
+        # Keep the historical single-probe draw exactly, so that gp_probes=1
+        # reproduces pre-existing runs bit for bit.
+        return jax.vmap(lambda k: jax.random.rademacher(
+            k, (sample_size, classes_dim), dtype=dtype))(keys)[:, None]
+      return jax.vmap(lambda k: jax.random.rademacher(
+          k, (num_probes, sample_size, classes_dim), dtype=dtype))(keys)
+
+    def _penalty(probs_fn, primals, rng_eps, rng_row):
+      probs = probs_fn(*primals)
+      stoch_dim, classes_dim = probs.shape[1], probs.shape[2]
+      rows, num_rows = _select_row_indices(stoch_dim, rng_row)
+      eps = _probes(rng_eps, num_rows, classes_dim, probs.dtype)
+      return self._row_energies(
+          probs_fn, primals, rows, eps, unroll=probe_unroll), num_rows
+
+    def _record(prefix, energies, num_rows):
+      """Reduce [num_rows, num_probes, sample] energies to loss and metrics."""
+      per_row = energies.mean(axis=1)     # probe average: the m-probe estimate
+      per_sample = per_row.mean(axis=0)   # average over the selected rows
+      total = per_row.sum(axis=0)
+      losses[prefix] = self._scatter(per_sample, pts)
+      metrics[prefix] = per_sample.mean()
+      metrics[f'{prefix}_total'] = total.mean()
+      metrics[f'{prefix}_row_mean'] = jnp.mean(per_row)
+      metrics[f'{prefix}_row_std'] = jnp.std(jnp.mean(per_row, axis=1))
+      metrics[f'{prefix}_rows_used'] = num_rows
+      metrics[f'{prefix}_probes_used'] = num_probes
+
     # Prior gradient penalty: gradient of categorical probs w.r.t. h
-    if self.gp['prior_lam'] > 0:
-      deter_sample = deter_flat[indices]
-
-      def prior_probs_fn(h):
-        """Compute prior categorical probabilities using embodied.jax.outs.Categorical."""
-        logits = self._prior(h)  # shape: [batch, stoch, classes]
-        cat = embodied.jax.outs.Categorical(logits, self.unimix)
-        probs = jax.nn.softmax(cat.logits, axis=-1)  # [batch, stoch, classes]
-        return probs
-
-      # Get output shape
-      probs_sample = prior_probs_fn(deter_sample)  # [sample_size, stoch, classes]
-      stoch_dim = probs_sample.shape[1]
-      classes_dim = probs_sample.shape[2]
-
-      rng_rows_prior = jax.random.fold_in(rng_rows, 0)
-      selected_rows, num_rows = _select_row_indices(stoch_dim, rng_rows_prior)
-
-      # Generate independent random vectors only for selected rows
-      rng_keys = jax.random.split(rng_prior, num_rows)
-      eps_per_row = jax.vmap(
-          lambda k: jax.random.rademacher(k, (sample_size, classes_dim), dtype=probs_sample.dtype)
-      )(rng_keys)  # [num_rows, sample_size, classes]
-
-      def compute_row_penalty(row_idx, eps_row):
-        """Compute gradient penalty for a single row."""
-        def row_probs_fn(h):
-          probs = prior_probs_fn(h)  # [sample_size, stoch, classes]
-          return probs[:, row_idx, :]  # [sample_size, classes]
-
-        _, vjp_func = jax.vjp(row_probs_fn, deter_sample)
-        grad = vjp_func(eps_row)[0]  # [sample_size, deter_dim]
-        row_penalty = jnp.sum(jnp.square(grad), axis=-1)  # [sample_size]
-        return row_penalty
-
-      # Compute penalty for selected rows using vmap
-      all_row_penalties = jax.vmap(compute_row_penalty)(selected_rows, eps_per_row)
-      # all_row_penalties shape: [num_rows, sample_size]
-
-      # Average across selected rows to get per-sample penalty
-      prior_penalty_per_row = jnp.mean(all_row_penalties, axis=0)  # [sample_size]
-      prior_penalty_total = jnp.sum(all_row_penalties, axis=0)  # [sample_size]
-
-      # Reshape back to [B, T]
-      prior_penalty_full = jnp.zeros((total_size,), dtype=prior_penalty_per_row.dtype)
-      prior_penalty_full = prior_penalty_full.at[indices].set(prior_penalty_per_row)
-      prior_penalty_full = prior_penalty_full.reshape((B, T))
-
-      losses['gp_prior'] = prior_penalty_full
-      metrics['gp_prior'] = prior_penalty_per_row.mean()
-      metrics['gp_prior_total'] = prior_penalty_total.mean()
-      metrics['gp_prior_row_mean'] = jnp.mean(all_row_penalties)
-      metrics['gp_prior_row_std'] = jnp.std(jnp.mean(all_row_penalties, axis=1))
-      metrics['gp_prior_rows_used'] = num_rows
+    if self._gp['prior_lam'] > 0:
+      energies, num_rows = _penalty(
+          self._prior_probs, (deter_flat[indices],),
+          rng_prior, jax.random.fold_in(rng_rows, 0))
+      _record('gp_prior', energies, num_rows)
 
     # Posterior gradient penalty: gradient of categorical probs w.r.t. [h, e]
-    if self.gp['post_lam'] > 0:
-      deter_sample = deter_flat[indices]
-      tokens_sample = tokens_flat[indices]
-
-      def posterior_probs_fn(h, e):
-        """Compute posterior categorical probabilities using embodied.jax.outs.Categorical."""
-        x = e if self.absolute else jnp.concatenate([h, e], -1)
-        for i in range(self.obslayers):
-          x = self.sub(f'obs{i}', nn.Linear, self.hidden, **self.kw)(x)
-          x = nn.act(self.act)(self.sub(f'obs{i}norm', nn.Norm, self.norm)(x))
-        logits = self._logit('obslogit', x)  # shape: [batch, stoch, classes]
-        cat = embodied.jax.outs.Categorical(logits, self.unimix)
-        probs = jax.nn.softmax(cat.logits, axis=-1)  # [batch, stoch, classes]
-        return probs
-
-      # Get output shape
-      probs_sample = posterior_probs_fn(deter_sample, tokens_sample)
-      stoch_dim = probs_sample.shape[1]
-      classes_dim = probs_sample.shape[2]
-
-      rng_rows_post = jax.random.fold_in(rng_rows, 1)
-      selected_rows, num_rows = _select_row_indices(stoch_dim, rng_rows_post)
-
-      # Generate independent random vectors only for selected rows
-      rng_keys = jax.random.split(rng_post, num_rows)
-      eps_per_row = jax.vmap(
-          lambda k: jax.random.rademacher(k, (sample_size, classes_dim), dtype=probs_sample.dtype)
-      )(rng_keys)  # [num_rows, sample_size, classes]
-
-      def compute_row_penalty_post(row_idx, eps_row):
-        """Compute gradient penalty for a single row (posterior)."""
-        def row_probs_fn(h, e):
-          probs = posterior_probs_fn(h, e)  # [sample_size, stoch, classes]
-          return probs[:, row_idx, :]  # [sample_size, classes]
-
-        _, vjp_func = jax.vjp(row_probs_fn, deter_sample, tokens_sample)
-        grad_h, grad_e = vjp_func(eps_row)
-        row_penalty = (jnp.sum(jnp.square(grad_h), axis=-1) +
-                      jnp.sum(jnp.square(grad_e), axis=-1))  # [sample_size]
-        return row_penalty
-
-      # Compute penalty for selected rows using vmap
-      all_row_penalties = jax.vmap(compute_row_penalty_post)(selected_rows, eps_per_row)
-      # all_row_penalties shape: [num_rows, sample_size]
-
-      # Average across selected rows to get per-sample penalty
-      post_penalty_per_row = jnp.mean(all_row_penalties, axis=0)  # [sample_size]
-      post_penalty_total = jnp.sum(all_row_penalties, axis=0)  # [sample_size]
-
-      # Reshape back to [B, T]
-      post_penalty_full = jnp.zeros((total_size,), dtype=post_penalty_per_row.dtype)
-      post_penalty_full = post_penalty_full.at[indices].set(post_penalty_per_row)
-      post_penalty_full = post_penalty_full.reshape((B, T))
-
-      losses['gp_post'] = post_penalty_full
-      metrics['gp_post'] = post_penalty_per_row.mean()
-      metrics['gp_post_total'] = post_penalty_total.mean()
-      metrics['gp_post_row_mean'] = jnp.mean(all_row_penalties)
-      metrics['gp_post_row_std'] = jnp.std(jnp.mean(all_row_penalties, axis=1))
-      metrics['gp_post_rows_used'] = num_rows
+    if self._gp['post_lam'] > 0:
+      energies, num_rows = _penalty(
+          self._post_probs, (deter_flat[indices], tokens_flat[indices]),
+          rng_post, jax.random.fold_in(rng_rows, 1))
+      _record('gp_post', energies, num_rows)
 
     return losses, metrics
 

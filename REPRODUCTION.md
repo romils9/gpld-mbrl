@@ -108,6 +108,20 @@ python compare_lipschitz.py \
   --lipschitz_dir /path/to/gpld_run
 ```
 
+## Regularizer arms beyond GPLD
+
+This tree also implements VAT, noise-consistency (RPT), input-noise injection
+and spectral normalization, all on the same posterior head and the same
+training loop. See *Smoothness regularizer arms* in README.md for the flags,
+and run them with `run_arm.sh`. `python tests/test_arms_selfcheck.py` validates
+a fresh clone on CPU in seconds.
+
+**Effective lambda changed after the paper.** The penalty is now normalized by
+the sampling fraction, so effective lambda equals `POST_LAM` at any
+`SAMPLE_FRAC`; the original release gave `POST_LAM * SAMPLE_FRAC`. A published
+run at `POST_LAM=0.5, SAMPLE_FRAC=0.5` corresponds to **`POST_LAM=0.25`** here.
+The two agree bitwise at `SAMPLE_FRAC=1.0`.
+
 ## Reproducibility notes
 
 The run scripts set `PYTHONHASHSEED`, `TF_DETERMINISTIC_OPS`, and `TF_CUDNN_DETERMINISTIC` for each seed where applicable. However, exact reproducibility is not expected due to JAX/GPU nondeterminism, simulator behavior, hardware differences, and stochastic reinforcement-learning training. The provided scripts and configurations are intended to reproduce the experimental setup and approximate performance trends reported in the paper.

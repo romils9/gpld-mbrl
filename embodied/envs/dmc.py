@@ -25,7 +25,7 @@ class DMC(embodied.Env):
 
     if seed is not None:
       np.random.seed(seed)
-
+    
     if isinstance(env, str):
       domain, task = env.split('_', 1)
       if camera == -1:

@@ -41,7 +41,7 @@ def train_eval(
   should_train = elements.when.Ratio(args.train_ratio / batch_steps)
   should_log = elements.when.Clock(args.log_every)
   should_save = elements.when.Clock(args.save_every)
-
+  
   # Step-based evaluation trigger using eval_freq
   eval_freq = getattr(args, 'eval_freq', 5000)
   last_eval_step = [0]  # Use list to allow mutation in closure
@@ -53,7 +53,7 @@ def train_eval(
       last_eval_step[0] = (current // eval_freq) * eval_freq
       return True
     return False
-
+  
   # Step-based checkpoint saving (in addition to time-based)
   # save_every_steps: if > 0, save checkpoint every N steps
   # save_on_eval: if True, save checkpoint after each evaluation
@@ -70,11 +70,11 @@ def train_eval(
       last_save_step[0] = (current // save_every_steps) * save_every_steps
       return True
     return False
-
+  
   # Multi-checkpoint saving to step-numbered folders
   ckpt_dir = logdir / 'ckpt'
   ckpt_dir.mkdir()
-
+  
   def save_checkpoint_at_step(current_step, agent_obj, replay_train_obj, replay_eval_obj, tag=''):
     """Save checkpoint to a step-numbered folder."""
     step_int = int(current_step)
@@ -83,34 +83,34 @@ def train_eval(
       folder_name = f'{folder_name}_{tag}'
     ckpt_path = ckpt_dir / folder_name
     ckpt_path.mkdir()
-
+    
     # Save agent state
     agent_state = agent_obj.save()
     with open(str(ckpt_path / 'agent.pkl'), 'wb') as f:
       pickle.dump(agent_state, f)
-
+    
     # Save step
     with open(str(ckpt_path / 'step.pkl'), 'wb') as f:
       pickle.dump(step_int, f)
-
+    
     # Save replay metadata (not the actual data, just like elements.Checkpoint)
     with open(str(ckpt_path / 'replay_train.pkl'), 'wb') as f:
       pickle.dump(None, f)
     with open(str(ckpt_path / 'replay_eval.pkl'), 'wb') as f:
       pickle.dump(None, f)
-
+    
     # Mark as done
     (ckpt_path / 'done').write('')
-
+    
     # Update latest pointer
     (ckpt_dir / 'latest').write(folder_name)
-
+    
     print(f'  Saved checkpoint to {ckpt_path}')
-
+    
     # Clean up old checkpoints if keep_checkpoints > 0
     if keep_checkpoints > 0:
       cleanup_old_checkpoints(keep_checkpoints)
-
+  
   def cleanup_old_checkpoints(keep_n):
     """Keep only the N most recent step-based checkpoints."""
     # Find all step_* folders
@@ -124,11 +124,11 @@ def train_eval(
           step_folders.append((step_num, item))
         except (ValueError, IndexError):
           continue
-
+    
     # Sort by step number (descending) and remove old ones
     step_folders.sort(key=lambda x: x[0], reverse=True)
     folders_to_remove = step_folders[keep_n:]
-
+    
     for _, folder_name in folders_to_remove:
       folder_path = ckpt_dir / folder_name
       try:
@@ -257,7 +257,7 @@ def train_eval(
 
     if should_save(step):
       cp.save()
-
+    
     # Step-based checkpoint saving (independent of time-based)
     if should_save_step(step):
       print(f'Saving checkpoint at step {int(step)} (step-based)')
